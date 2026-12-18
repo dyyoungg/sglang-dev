@@ -931,7 +931,7 @@ class TestNormalizeTpStyle(CustomTestCase):
     def test_tied_embedding_plan_normalizes(self):
         from transformers import AutoConfig
 
-        from sglang.srt.models.transformers import _normalize_tp_style
+        from sglang.srt.models.sgl_transformers import _normalize_tp_style
 
         plan = AutoConfig.for_model(
             "llama", tie_word_embeddings=True
@@ -942,7 +942,7 @@ class TestNormalizeTpStyle(CustomTestCase):
                 _normalize_tp_style(style)
 
     def test_unknown_style_still_raises(self):
-        from sglang.srt.models.transformers import _normalize_tp_style
+        from sglang.srt.models.sgl_transformers import _normalize_tp_style
 
         with self.assertRaises(ValueError):
             _normalize_tp_style("mla_kv_a_proj")

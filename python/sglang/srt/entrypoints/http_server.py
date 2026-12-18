@@ -19,6 +19,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 
 import asyncio
 import dataclasses
+import json
 import logging
 import os
 import ssl
@@ -2239,7 +2240,7 @@ KIMI_VLM_WARMUP_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7Gk
 KIMI_K3_VLM_WARMUP_PNG_PICTURE_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAcAAAAHACAIAAAC6Ry8kAAACX0lEQVR42u3BMQEAAADCoPVPbQwfoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAtwEyRwAB32QPDQAAAABJRU5ErkJggg=="
 
 
-def _get_vlm_warmup_image_base64(model_info: dict) -> str:
+def _get_vlm_warmup_image_base64(model_info: dict, model_path: Optional[str] = None) -> str:
     """Choose the VLM image used by the startup warmup request.
 
     A 512x512 image triggers Kimi K2.5/K2.7's representative compiled
@@ -2250,6 +2251,38 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
     """
 
     architectures = model_info.get("architectures") or []
+    patch_size = merge_size = None
+    if model_path:
+        for config_name in ("processor_config.json", "config.json"):
+            config_path = os.path.join(model_path, config_name)
+            try:
+                with open(config_path, encoding="utf-8") as config_file:
+                    config = json.load(config_file)
+            except (OSError, json.JSONDecodeError):
+                continue
+            image_processor = config.get("image_processor", {})
+            image_config = config.get("encoder_config", {}).get("image_config", {})
+            patch_size = image_processor.get("patch_size") or image_config.get(
+                "patch_size"
+            )
+            merge_size = image_processor.get("merge_size") or image_config.get(
+                "spatial_merge_size"
+            )
+            if patch_size:
+                merge_size = merge_size or 1
+                break
+    if patch_size == 14 and merge_size == 2:
+        logger.info(
+            "Using a 448x448 VLM startup warmup image for patch_size=14, "
+            "merge_size=2."
+        )
+        return _make_vlm_warmup_image_base64(448)
+    if patch_size == 16 and merge_size == 2:
+        logger.info(
+            "Using a 512x512 VLM startup warmup image for patch_size=16, "
+            "merge_size=2."
+        )
+        return _make_vlm_warmup_image_base64(512)
     if (
         "KimiK3ForConditionalGeneration" in architectures
         or model_info.get("model_type") == "kimi_k3"
@@ -2266,6 +2299,20 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
         )
         return KIMI_VLM_WARMUP_PNG_PICTURE_BASE64
     return MINIMUM_PNG_PICTURE_BASE64
+
+
+def _make_vlm_warmup_image_base64(side: int) -> str:
+    """Create a valid square PNG whose side aligns to a VLM patch grid."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    image_buffer = io.BytesIO()
+    Image.new("RGB", (side, side), color=(127, 127, 127)).save(
+        image_buffer, format="PNG"
+    )
+    return base64.b64encode(image_buffer.getvalue()).decode("ascii")
 
 
 async def _send_disaggregation_warmup_requests(
@@ -2389,7 +2436,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                             "type": "image_url",
                             "image_url": {
                                 "url": "data:image/png;base64,"
-                                f"{_get_vlm_warmup_image_base64(model_info)}"
+                                f"{_get_vlm_warmup_image_base64(model_info, server_args.model_path)}"
                             },
                         },
                         {
@@ -2403,6 +2450,29 @@ def _execute_server_warmup(server_args: ServerArgs):
             "stream": False,
             "temperature": 0.0,
         }
+        if "LlavaQwen2ForCausalLM" in (model_info.get("architectures") or []) or (
+            model_info.get("model_type") == "llavaqwen2_omni"
+        ):
+            # BeeBee Omni's temporal patch size is 2. A single image is padded
+            # by the processor and can produce an invalid patch grid during
+            # startup warmup; send both image spans contiguously in one vision
+            # segment, which is the format required by BeeBee's pair parser.
+            image = "data:image/png;base64," + _get_vlm_warmup_image_base64(
+                model_info, server_args.model_path
+            )
+            request_name = "/generate"
+            json_data = {
+                "text": "<|vision_start|><image><image><|vision_end|>Describe the image.",
+                "image_data": [image, image],
+                "sampling_params": {
+                    "temperature": 0.0,
+                    "max_new_tokens": max_new_tokens,
+                },
+            }
+            logger.info(
+                "Using two contiguous image spans in one vision segment for "
+                "BeeBee Omni startup warmup."
+            )
         # BeeBee Omni Qwen3.5 checkpoints trained with paired vision frames
         # require two adjacent image spans inside one vision segment. The
         # generic OpenAI warmup sends one image, which the paired processor
@@ -2509,16 +2579,29 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
     freeze_headers = {}
     if freeze_key:
         freeze_headers["Authorization"] = f"Bearer {freeze_key}"
-    try:
-        res = requests.post(
-            server_args.url() + "/freeze_gc",
-            headers=freeze_headers,
-            timeout=10,
-            verify=ssl_verify_of(server_args),
-        )
-        res.raise_for_status()
-    except requests.exceptions.RequestException:
-        logger.warning("post-warmup freeze_gc failed", exc_info=True)
+    # The lifespan starts this warmup thread immediately before yielding to
+    # Uvicorn. On a fast startup, this request can race the HTTP listener bind
+    # and get ConnectionRefusedError even though the server is healthy. Retry
+    # only connection failures briefly; surface real HTTP/TLS failures below.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            res = requests.post(
+                server_args.url() + "/freeze_gc",
+                headers=freeze_headers,
+                timeout=10,
+                verify=ssl_verify_of(server_args),
+            )
+            res.raise_for_status()
+            return
+        except requests.exceptions.ConnectionError:
+            if time.monotonic() >= deadline:
+                logger.warning("post-warmup freeze_gc failed", exc_info=True)
+                return
+            time.sleep(0.1)
+        except requests.exceptions.RequestException:
+            logger.warning("post-warmup freeze_gc failed", exc_info=True)
+            return
 
 
 def _wait_and_warmup(

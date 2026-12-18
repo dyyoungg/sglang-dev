@@ -23,7 +23,7 @@ from sglang.srt.models.deepseek_ocr import (
     build_sam_vit_b,
     merge_multimodal_embeddings,
 )
-from sglang.srt.models.transformers import maybe_prefix
+from sglang.srt.models.sgl_transformers import maybe_prefix
 from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 _is_cpu_amx_available = cpu_has_amx_support()

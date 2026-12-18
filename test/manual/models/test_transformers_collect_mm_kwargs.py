@@ -1,7 +1,7 @@
 """
 Unit tests for MultiModalMixin._collect_mm_kwargs' handling of 5D
 pixel_values features in the generic Transformers fallback backend
-(sglang.srt.models.transformers).
+(sglang.srt.models.sgl_transformers).
 """
 
 import unittest
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.models.transformers import MultiModalMixin
+from sglang.srt.models.sgl_transformers import MultiModalMixin
 
 
 def _make_item(modality_name, feature, model_specific_data=None):

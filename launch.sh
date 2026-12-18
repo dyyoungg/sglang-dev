@@ -39,4 +39,6 @@ sglang serve \
    --max-image-bs 32 \
    --no-mm-use-compiled-rope \
    --mm-enable-dp-encoder \
-   --sampling-backend legacy_top_kp
+   --sampling-backend legacy_top_kp \
+   --max-mamba-cache-size 24 \
+   --max-running-requests 4
